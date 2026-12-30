@@ -503,6 +503,28 @@ namespace dxvk {
       return false;
     }
 
+    static bool imageSubresourceRangesOverlap(
+      const VkImageSubresourceRange&  a,
+      const VkImageSubresourceRange&  b) {
+      if (!(a.aspectMask & b.aspectMask))
+        return false;
+
+      bool mipOverlap = (a.levelCount == VK_REMAINING_MIP_LEVELS || b.levelCount == VK_REMAINING_MIP_LEVELS)
+        ? (a.levelCount == VK_REMAINING_MIP_LEVELS
+            ? (b.levelCount == VK_REMAINING_MIP_LEVELS || a.baseMipLevel < b.baseMipLevel + b.levelCount)
+            : b.baseMipLevel < a.baseMipLevel + a.levelCount)
+        : (a.baseMipLevel < b.baseMipLevel + b.levelCount && a.baseMipLevel + a.levelCount > b.baseMipLevel);
+
+      if (!mipOverlap)
+        return false;
+
+      return (a.layerCount == VK_REMAINING_ARRAY_LAYERS || b.layerCount == VK_REMAINING_ARRAY_LAYERS)
+        ? (a.layerCount == VK_REMAINING_ARRAY_LAYERS
+            ? (b.layerCount == VK_REMAINING_ARRAY_LAYERS || a.baseArrayLayer < b.baseArrayLayer + b.layerCount)
+            : b.baseArrayLayer < a.baseArrayLayer + a.layerCount)
+        : (a.baseArrayLayer < b.baseArrayLayer + b.layerCount && a.baseArrayLayer + a.layerCount > b.baseArrayLayer);
+    }
+
     /**
      * \brief Checks whether a specific image has a deferred barrier for the given stages
      * \param [in] image Vulkan image handle
@@ -516,6 +538,48 @@ namespace dxvk {
 
       for (const auto& b : m_deferredImageBarriers) {
         if (b.image == image && (b.dstStageMask & matchMask))
+          return true;
+      }
+
+      return false;
+    }
+
+    bool hasDeferredImageBarrier(
+            VkImage                     image,
+      const VkImageSubresourceRange&    subresources,
+            VkPipelineStageFlags2       stages) const {
+      VkPipelineStageFlags2 matchMask = expandStageMatchMask(stages);
+
+      for (const auto& b : m_deferredImageBarriers) {
+        if (b.image == image && (b.dstStageMask & matchMask)
+         && imageSubresourceRangesOverlap(b.subresourceRange, subresources))
+          return true;
+      }
+
+      return false;
+    }
+
+    bool hasPendingBarrierForImage(
+            VkImage                     image,
+      const VkImageSubresourceRange&    subresources,
+            VkPipelineStageFlags2       stages) const {
+      VkPipelineStageFlags2 matchMask = expandStageMatchMask(stages);
+
+      if ((m_memoryBarrier.dstStageMask & matchMask)
+       || (m_deferredMemoryBarrier.dstStageMask & matchMask))
+        return true;
+
+      for (const auto& b : m_imageBarriers) {
+        if (b.image == image
+         && (b.oldLayout != b.newLayout || (b.dstStageMask & matchMask))
+         && imageSubresourceRangesOverlap(b.subresourceRange, subresources))
+          return true;
+      }
+
+      for (const auto& b : m_deferredImageBarriers) {
+        if (b.image == image
+         && (b.oldLayout != b.newLayout || (b.dstStageMask & matchMask))
+         && imageSubresourceRangesOverlap(b.subresourceRange, subresources))
           return true;
       }
 

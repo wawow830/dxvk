@@ -9444,7 +9444,27 @@ namespace dxvk {
       bool hasHazard = checkHazards && this->checkGraphicsHazards<Indexed, Indirect>();
 
       if (hasHazard || needsDeferredGfx || needsPreRasterWar || needsFragmentWar) {
-        this->endCurrentPass(true);
+        // When recording into a secondary command buffer (GpRenderPassSecondaryCmd)
+        // with no intra-pass memory writes (prior or current draw), cmdBeginRendering
+        // has not been emitted onto primary m_execBuffer yet, and all pending/deferred
+        // barriers in m_execBarriers originate from prior passes before this render
+        // pass began. Temporarily target the primary command buffer so barriers are
+        // emitted before cmdBeginRendering instead of splitting the TBDR render pass.
+        bool hoistBeforeSecondaryPass =
+          m_flags.all(DxvkContextFlag::GpRenderPassActive,
+                      DxvkContextFlag::GpRenderPassSecondaryCmd)
+          && !m_flags.test(DxvkContextFlag::GpRenderPassSideEffects)
+          && !m_flags.test(DxvkContextFlag::GpXfbActive)
+          && !(m_renderPassBarrierSrc.access & vk::AccessWriteMask2)
+          && !m_state.gp.flags.any(DxvkGraphicsPipelineFlag::HasStorageDescriptors,
+                                   DxvkGraphicsPipelineFlag::HasTransformFeedback);
+
+        VkCommandBuffer suspendedSecondary = VK_NULL_HANDLE;
+
+        if (hoistBeforeSecondaryPass)
+          suspendedSecondary = m_cmd->suspendSecondaryCommandBuffer();
+        else
+          this->endCurrentPass(true);
 
         // Re-check m_deferredWar after endCurrentPass(true) because ending an
         // active synchronized read-only render pass populates deferred WAR buckets.
@@ -9460,6 +9480,9 @@ namespace dxvk {
           this->flushDeferredWarStages(warWriteStages);
 
         this->flushGraphicsBarriers(gfxMemDst | warWriteStages, gfxImgDst, layout, true);
+
+        if (suspendedSecondary)
+          m_cmd->resumeSecondaryCommandBuffer(suspendedSecondary);
       }
 
       // The render pass flag gets reset when the render pass ends, so set it late
@@ -11027,9 +11050,10 @@ namespace dxvk {
           needsFlush = m_execBarriers.hasDeferredMemoryStages(e.stages)
                     || (isSparse
                       ? m_execBarriers.hasDeferredImageStages(e.stages)
-                      : m_execBarriers.hasDeferredImageBarrier(e.image->handle(), e.stages));
+                      : m_execBarriers.hasDeferredImageBarrier(e.image->handle(), e.imageSubresources, e.stages));
 
-          if (!needsFlush) {
+          if (!needsFlush && (isSparse || m_execBarriers.hasPendingBarrierForImage(
+                e.image->handle(), e.imageSubresources, e.stages))) {
             if (!e.imageExtent.width) {
               needsFlush = resourceHasAccess(*e.image, e.imageSubresources,
                 DxvkAccess::Write, DxvkAccessOp::None);
